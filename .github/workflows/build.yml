@@ -6,71 +6,49 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read    # checkout 只读即可，不再创建 Release
+  packages: write   # 推送 GHCR 镜像必需
 
 jobs:
-  build:
-    name: Build (${{ matrix.artifact }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            artifact: cline-proxy-desktop.exe
-            ldflags: "-s -w -H windowsgui"
-          - runner: macos-latest
-            artifact: cline-proxy-desktop-darwin-arm64
-            ldflags: "-s -w"
-          - runner: ubuntu-22.04
-            artifact: cline-proxy-desktop-linux-amd64
-            ldflags: "-s -w"
+  docker:
+    name: Build & Push Docker Image (linux/amd64)
+    runs-on: ubuntu-22.04  # 原生 x86_64 架构：单架构构建无需 QEMU 模拟，速度快
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      # buildx 使用原生 driver 即可；单架构 amd64 不需要 setup-qemu / platforms 多值交叉构建
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
         with:
-          go-version: '1.25'
-          cache: true
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.0-dev
-
-      - name: Build
-        env:
-          CGO_LDFLAGS: ${{ runner.os == 'macOS' && '-framework UniformTypeIdentifiers' || '' }}
-          # tag 触发时为 v1.3.0 形式；workflow_dispatch 手动触发时为分支名
-          APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
-        run: go build -tags "desktop production" -trimpath -ldflags="-s -w -X main.appVersion=${APP_VERSION} ${{ matrix.ldflags }}" -o ${{ matrix.artifact }} .
-
-      - name: Verify selfcheck
-        if: runner.os != 'Linux'
-        run: ./${{ matrix.artifact }} -selfcheck
-
-      - uses: actions/upload-artifact@v4
+      # 镜像名必须全小写：qian9008/cline2api 已是小写，直接用 github.repository
+      # tag 触发 → v1.3.0 + latest；手动触发 → dev + sha-xxxxxxx
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+            type=sha,format=short,enable=${{ github.ref_type != 'tag' }}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
 
-  release:
-    name: Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Build and push
+        uses: docker/build-push-action@v6
         with:
-          generate_release_notes: true
-          files: |
-            cline-proxy-desktop.exe/cline-proxy-desktop.exe
-            cline-proxy-desktop-darwin-arm64/cline-proxy-desktop-darwin-arm64
-            cline-proxy-desktop-linux-amd64/cline-proxy-desktop-linux-amd64
+          context: .
+          platforms: linux/amd64   # 仅 x86_64，Dockerfile 无需改动
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+          # 复用 GHA 缓存：go mod 下载与编译层命中后不再重复拉取/编译
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
